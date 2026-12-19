@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pkl
+*.log
+.env
+paper_morning_gap_log.csv

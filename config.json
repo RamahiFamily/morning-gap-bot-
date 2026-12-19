@@ -1,0 +1,5 @@
+{
+  "MIN_GAP_PCT": 10.0,
+  "ALLOC_PCT": 0.20,
+  "STOP_LOSS_PCT": 0.05
+}
