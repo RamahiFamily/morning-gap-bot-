@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Morning Gap Bot Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen p-4 md:p-8 font-sans">
+  <div class="max-w-5xl mx-auto space-y-6">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight">Morning Gap Paper Bot</h1>
+        <p class="text-slate-400 text-sm">Live log from Supabase &bull; 9:27 AM ET scans</p>
+      </div>
+      <button onclick="loadTrades()" class="self-start sm:self-auto px-4 py-2 bg-slate-800 hover:bg-slate-700 text-sm font-medium rounded-lg border border-slate-700 transition">
+        Refresh
+      </button>
+    </div>
+
+    <!-- Summary Cards -->
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <div class="text-slate-400 text-xs uppercase tracking-wider">Total P&amp;L</div>
+        <div id="stat-pnl" class="text-2xl font-bold mt-1">—</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <div class="text-slate-400 text-xs uppercase tracking-wider">Trades Entered</div>
+        <div id="stat-trades" class="text-2xl font-bold mt-1">—</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <div class="text-slate-400 text-xs uppercase tracking-wider">Win Rate</div>
+        <div id="stat-winrate" class="text-2xl font-bold mt-1">—</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <div class="text-slate-400 text-xs uppercase tracking-wider">Total Scans</div>
+        <div id="stat-scans" class="text-2xl font-bold mt-1">—</div>
+      </div>
+    </div>
+
+    <!-- Status / Error -->
+    <div id="status-msg" class="text-sm text-slate-400">Loading trades...</div>
+
+    <!-- Table -->
+    <div class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm text-left">
+          <thead class="bg-slate-800/60 text-slate-300 text-xs uppercase tracking-wider">
+            <tr>
+              <th class="px-4 py-3">Date</th>
+              <th class="px-4 py-3">Symbol</th>
+              <th class="px-4 py-3">Gap %</th>
+              <th class="px-4 py-3">Status</th>
+              <th class="px-4 py-3 text-right">Qty</th>
+              <th class="px-4 py-3 text-right">Entry</th>
+              <th class="px-4 py-3 text-right">Exit</th>
+              <th class="px-4 py-3 text-right">P&amp;L</th>
+              <th class="px-4 py-3">Notes</th>
+            </tr>
+          </thead>
+          <tbody id="trades-body" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const SUPABASE_URL = "https://znxnmjuglmdfjelahodu.supabase.co";
+    const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpueG5tanVnbG1kZmplbGFob2R1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc2NDM2ODIsImV4cCI6MjExMzIxOTY4Mn0._ttVrqxs1G3qdxd14Gz5KPPORK3jE9Y_IP6mA1awHts";
+
+    function fmtMoney(val) {
+      if (val === null || val === undefined || isNaN(val)) return "—";
+      const sign = val > 0 ? "+" : "";
+      return `${sign}$${Number(val).toFixed(2)}`;
+    }
+
+    function fmtPrice(val) {
+      if (!val || Number(val) === 0) return "—";
+      return `$${Number(val).toFixed(2)}`;
+    }
+
+    async function loadTrades() {
+      const statusEl = document.getElementById("status-msg");
+      const tbody = document.getElementById("trades-body");
+      statusEl.textContent = "Loading trades...";
+
+      try {
+        const res = await fetch(
+          `${SUPABASE_URL}/rest/v1/paper_trades?select=*&order=trade_date.desc,created_at.desc`,
+          {
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+            }
+          }
+        );
+
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const rows = await res.json();
+
+        let totalPnl = 0;
+        let enteredCount = 0;
+        let closedCount = 0;
+        let winCount = 0;
+
+        tbody.innerHTML = "";
+        for (const r of rows) {
+          const qty = Number(r.qty || 0);
+          const entry = Number(r.entry_price || 0);
+          const exit = Number(r.exit_price || 0);
+          let pnl = null;
+
+          if (r.entered) enteredCount++;
+          if (r.entered && qty > 0 && entry > 0 && exit > 0) {
+            pnl = (exit - entry) * qty;
+            totalPnl += pnl;
+            closedCount++;
+            if (pnl > 0) winCount++;
+          }
+
+          const pnlColor =
+            pnl === null ? "text-slate-400" : pnl >= 0 ? "text-emerald-400" : "text-rose-400";
+          const gapText =
+            r.gap_pct !== null && r.gap_pct !== undefined
+              ? `${Number(r.gap_pct) >= 0 ? "+" : ""}${Number(r.gap_pct).toFixed(2)}%`
+              : "—";
+
+          const tr = document.createElement("tr");
+          tr.className = "hover:bg-slate-800/40";
+          tr.innerHTML = `
+            <td class="px-4 py-3 whitespace-nowrap text-slate-300">${r.trade_date || "—"}</td>
+            <td class="px-4 py-3 font-semibold">${r.symbol || "—"}</td>
+            <td class="px-4 py-3 whitespace-nowrap">${gapText}</td>
+            <td class="px-4 py-3 whitespace-nowrap">
+              <span class="px-2 py-0.5 rounded-full text-xs bg-slate-800 border border-slate-700">${r.status || "—"}</span>
+            </td>
+            <td class="px-4 py-3 text-right">${qty > 0 ? qty : "—"}</td>
+            <td class="px-4 py-3 text-right">${fmtPrice(entry)}</td>
+            <td class="px-4 py-3 text-right">${fmtPrice(exit)}</td>
+            <td class="px-4 py-3 text-right font-medium ${pnlColor}">${pnl === null ? "—" : fmtMoney(pnl)}</td>
+            <td class="px-4 py-3 text-slate-400 max-w-xs truncate">${r.notes || ""}</td>
+          `;
+          tbody.appendChild(tr);
+        }
+
+        const pnlEl = document.getElementById("stat-pnl");
+        pnlEl.textContent = closedCount > 0 ? fmtMoney(totalPnl) : "$0.00";
+        pnlEl.className = `text-2xl font-bold mt-1 ${totalPnl >= 0 ? "text-emerald-400" : "text-rose-400"}`;
+        document.getElementById("stat-trades").textContent = enteredCount;
+        document.getElementById("stat-winrate").textContent =
+          closedCount > 0 ? `${Math.round((winCount / closedCount) * 100)}%` : "—";
+        document.getElementById("stat-scans").textContent = rows.length;
+        statusEl.textContent = rows.length === 0 ? "No rows yet — waiting for the next 9:27 AM ET scan." : `Last updated: ${new Date().toLocaleTimeString()}`;
+      } catch (err) {
+        statusEl.textContent = `Error loading trades: ${err.message}`;
+      }
+    }
+
+    loadTrades();
+  </script>
+</body>
+</html>
