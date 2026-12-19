@@ -2,6 +2,8 @@ import os
 import csv
 import json
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -48,6 +50,9 @@ API_SECRET = os.environ.get("ALPACA_API_SECRET")
 if not API_KEY or not API_SECRET:
     raise RuntimeError("Missing ALPACA_API_KEY or ALPACA_API_SECRET in environment or .env")
 
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+
 PAPER_MODE = True                       # Safety lock: always paper=True
 ALLOC_PCT = float(_CONFIG["ALLOC_PCT"])
 MIN_GAP_PCT = float(_CONFIG["MIN_GAP_PCT"])
@@ -69,6 +74,39 @@ stock_client = StockHistoricalDataClient(API_KEY, API_SECRET)
 def now_et():
     return datetime.now(ET)
 
+def log_to_supabase(row_dict):
+    """POST a scan/trade/skip row to Supabase paper_trades without crashing the bot on error."""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        print("[Supabase] Skipping log: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured.")
+        return
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/paper_trades"
+        payload = json.dumps(row_dict).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "apikey": SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                "Content-Type": "application/json",
+                "Prefer": "return=minimal",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status >= 300:
+                print(f"[Supabase] Unexpected HTTP status {resp.status}")
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        print(f"[Supabase] HTTP error {e.code} logging row: {err_body or e.reason}")
+    except Exception as e:
+        print(f"[Supabase] Failed to log row (continuing bot): {e}")
+
+
 def log_row(row_dict):
     file_exists = os.path.exists(LOG_FILE)
     fields = ["date", "symbol", "pre_gap_pct", "open_px", "dipped", "qty", "entry_px", "stop_px", "status", "note"]
@@ -77,6 +115,7 @@ def log_row(row_dict):
         if not file_exists:
             w.writeheader()
         w.writerow(row_dict)
+    log_to_supabase(row_dict)
 
 def wait_until(target_time):
     while True:
