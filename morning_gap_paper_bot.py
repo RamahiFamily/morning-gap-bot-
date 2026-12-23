@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, StopOrderRequest, GetOrdersRequest
+from alpaca.trading.requests import MarketOrderRequest, StopOrderRequest, GetOrdersRequest, GetCalendarRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.data.historical.stock import StockHistoricalDataClient
 from alpaca.data.requests import StockSnapshotRequest, StockBarsRequest
@@ -266,6 +266,38 @@ def _fetch_snapshots_with_bisect(batch, active_feed, err_state, max_errors=5):
         return merged
 
 
+def _to_et(ts):
+    if ts is None:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=ZoneInfo("UTC"))
+    return ts.astimezone(ET)
+
+
+def get_previous_trading_day(today_date):
+    """Determine the actual previous trading day using Alpaca's calendar (fallback to most recent weekday)."""
+    try:
+        cal = trading_client.get_calendar(
+            GetCalendarRequest(
+                start=today_date - timedelta(days=10),
+                end=today_date - timedelta(days=1),
+            )
+        )
+        if cal:
+            d = cal[-1].date
+            if isinstance(d, str):
+                return datetime.strptime(d, "%Y-%m-%d").date()
+            if isinstance(d, datetime):
+                return d.date()
+            return d
+    except Exception as e:
+        print(f"[{now_et().strftime('%H:%M:%S')}] [Calendar] Could not fetch calendar ({e}); falling back to most recent weekday.")
+    d = today_date - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
 def get_top_premarket_gainer(active_feed):
     """Bypass pydantic TXSE bug by calling raw /assets endpoint."""
     assets = trading_client.get("/assets", data={"asset_class": "us_equity", "status": "active"})
@@ -276,10 +308,21 @@ def get_top_premarket_gainer(active_feed):
         and a.get("symbol", "").isalpha()
         and len(a.get("symbol", "")) <= 5
     ]
-    print(f"[{now_et().strftime('%H:%M:%S')}] Scanning {len(symbols)} tickers on {active_feed.value.upper()} for +{MIN_GAP_PCT}% pre-market gappers...")
+    scan_now = now_et()
+    today_date = scan_now.date()
+    premarket_start = datetime.combine(today_date, dtime(4, 0), tzinfo=ET)
+    trade_cutoff = max(premarket_start, scan_now - timedelta(minutes=30))
+    prev_trading_day = get_previous_trading_day(today_date)
+
+    print(
+        f"[{scan_now.strftime('%H:%M:%S')}] Scanning {len(symbols)} tickers on {active_feed.value.upper()} "
+        f"for +{MIN_GAP_PCT}% pre-market gappers (prev trading day: {prev_trading_day}, trade cutoff: {trade_cutoff.strftime('%H:%M:%S')} ET)..."
+    )
 
     best = None
     valid_snapshots = 0
+    skipped_stale_trade = 0
+    skipped_stale_ref_bar = 0
     cleared_min_price = 0
     cleared_min_gap = 0
     err_state = {"printed": 0, "failed_batches": 0, "bad_symbols": 0}
@@ -290,10 +333,30 @@ def get_top_premarket_gainer(active_feed):
         if not snaps:
             continue
         for sym, snap in snaps.items():
-            if not snap or not snap.previous_daily_bar or not snap.latest_trade:
+            if not snap or not snap.latest_trade:
                 continue
             valid_snapshots += 1
-            pclose = float(snap.previous_daily_bar.close)
+
+            trade_ts_et = _to_et(getattr(snap.latest_trade, "timestamp", None))
+            if trade_ts_et is None or trade_ts_et.date() != today_date or trade_ts_et < trade_cutoff:
+                skipped_stale_trade += 1
+                continue
+
+            daily_bar = getattr(snap, "daily_bar", None)
+            prev_bar = getattr(snap, "previous_daily_bar", None)
+            daily_ts_et = _to_et(getattr(daily_bar, "timestamp", None)) if daily_bar else None
+            prev_ts_et = _to_et(getattr(prev_bar, "timestamp", None)) if prev_bar else None
+
+            if daily_bar and daily_ts_et and daily_ts_et.date() == prev_trading_day:
+                pclose = float(daily_bar.close)
+                ref_bar_date = daily_ts_et.date()
+            elif prev_bar and prev_ts_et and prev_ts_et.date() == prev_trading_day:
+                pclose = float(prev_bar.close)
+                ref_bar_date = prev_ts_et.date()
+            else:
+                skipped_stale_ref_bar += 1
+                continue
+
             last_px = float(snap.latest_trade.price)
             if last_px <= 0 or last_px < MIN_PRICE or pclose <= 0:
                 continue
@@ -302,16 +365,30 @@ def get_top_premarket_gainer(active_feed):
             if gap_pct >= MIN_GAP_PCT:
                 cleared_min_gap += 1
                 if best is None or gap_pct > best["gap_pct"]:
-                    best = {"symbol": sym, "gap_pct": gap_pct, "last_px": last_px, "pclose": pclose}
+                    best = {
+                        "symbol": sym,
+                        "gap_pct": gap_pct,
+                        "last_px": last_px,
+                        "pclose": pclose,
+                        "trade_ts_et": trade_ts_et,
+                        "ref_bar_date": ref_bar_date,
+                    }
         time.sleep(0.05)
 
     print(
         f"[{now_et().strftime('%H:%M:%S')}] [Scan Summary] Feed: {active_feed.value.upper()} | "
         f"Requested: {len(symbols)} | Valid snapshots: {valid_snapshots} | "
+        f"Skipped stale trade: {skipped_stale_trade} | Skipped stale ref bar: {skipped_stale_ref_bar} | "
         f"Cleared MIN_PRICE (${MIN_PRICE:g}): {cleared_min_price} | "
         f"Cleared MIN_GAP_PCT (+{MIN_GAP_PCT:g}%): {cleared_min_gap} | "
         f"Failed batches: {err_state['failed_batches']} | Bad symbols: {err_state['bad_symbols']}"
     )
+    if best:
+        print(
+            f"[{now_et().strftime('%H:%M:%S')}] [Winner] {best['symbol']} +{best['gap_pct']:.2f}% "
+            f"| Last: ${best['last_px']:.2f} @ {best['trade_ts_et'].strftime('%Y-%m-%d %H:%M:%S ET')} "
+            f"| Ref Close: ${best['pclose']:.2f} ({best['ref_bar_date']})"
+        )
     return best
 
 def check_dip_below_open(sym, today_date, active_feed):
