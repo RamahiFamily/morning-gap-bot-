@@ -204,11 +204,13 @@ def wait_until(target_time):
 def select_active_feed(sample_symbol="SPY"):
     """Test whether DataFeed.SIP is authorized once; fall back to DataFeed.IEX cleanly."""
     try:
-        stock_client.get_stock_snapshots(
+        stock_client.get_stock_snapshot(
             StockSnapshotRequest(symbol_or_symbols=[sample_symbol], feed=DataFeed.SIP)
         )
         print(f"[{now_et().strftime('%H:%M:%S')}] [Feed] DataFeed.SIP authorized — using SIP.")
         return DataFeed.SIP
+    except (AttributeError, TypeError):
+        raise
     except Exception as e:
         print(f"[{now_et().strftime('%H:%M:%S')}] [Feed] DataFeed.SIP unavailable ({e}) — falling back to DataFeed.IEX.")
         return DataFeed.IEX
@@ -217,9 +219,11 @@ def select_active_feed(sample_symbol="SPY"):
 def _fetch_snapshots_with_bisect(batch, active_feed, err_state, max_errors=5):
     """Fetch snapshots for a batch; bisect on error to isolate invalid symbols."""
     try:
-        return stock_client.get_stock_snapshots(
+        return stock_client.get_stock_snapshot(
             StockSnapshotRequest(symbol_or_symbols=batch, feed=active_feed)
         )
+    except (AttributeError, TypeError):
+        raise
     except Exception as e:
         err_msg = str(e)
         is_rate_limit = "429" in err_msg or "rate limit" in err_msg.lower()
@@ -230,9 +234,11 @@ def _fetch_snapshots_with_bisect(batch, active_feed, err_state, max_errors=5):
                 err_state["printed"] += 1
             time.sleep(1.0)
             try:
-                return stock_client.get_stock_snapshots(
+                return stock_client.get_stock_snapshot(
                     StockSnapshotRequest(symbol_or_symbols=batch, feed=active_feed)
                 )
+            except (AttributeError, TypeError):
+                raise
             except Exception as e2:
                 if err_state["printed"] < max_errors:
                     print(f"[{now_et().strftime('%H:%M:%S')}] [Scan] Retry failed for batch of {len(batch)}: {e2}")
@@ -408,7 +414,7 @@ def run_today():
     equity = float(acct.equity)
     budget = equity * ALLOC_PCT
 
-    snap = stock_client.get_stock_snapshots(StockSnapshotRequest(symbol_or_symbols=[sym], feed=active_feed)).get(sym)
+    snap = stock_client.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=[sym], feed=active_feed)).get(sym)
     est_px = float(snap.latest_trade.price) if (snap and snap.latest_trade) else open_px
     qty = int(budget // est_px)
 
