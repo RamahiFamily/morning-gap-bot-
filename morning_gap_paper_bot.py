@@ -128,9 +128,12 @@ def log_to_supabase(row_dict, entered=None, exit_price=None):
                 try:
                     data = json.loads(body)
                     if isinstance(data, list) and data and isinstance(data[0], dict):
-                        return data[0].get("id")
+                        row_id = data[0].get("id")
+                        print(f"[Supabase] Logged {supa_payload.get('status')} for {supa_payload.get('symbol')} (id={row_id})")
+                        return row_id
                 except Exception:
                     pass
+            print(f"[Supabase] Logged {supa_payload.get('status')} for {supa_payload.get('symbol')}")
     except urllib.error.HTTPError as e:
         err_body = ""
         try:
@@ -173,6 +176,8 @@ def update_supabase_exit(row_id, trade_date, symbol, exit_price, status, note=""
         with urllib.request.urlopen(req, timeout=10) as resp:
             if resp.status >= 300:
                 print(f"[Supabase] Unexpected HTTP status {resp.status} updating exit")
+            else:
+                print(f"[Supabase] Updated exit for {symbol}: {status} @ {exit_price}")
     except urllib.error.HTTPError as e:
         err_body = ""
         try:
@@ -434,7 +439,57 @@ def get_exit_datetime(clock, today_date):
     return default_exit_dt, next_close_et
 
 
+def reconcile_open_trades():
+    """Sync any ENTERED rows in Supabase that are no longer open in Alpaca."""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/paper_trades?entered=eq.true&status=eq.ENTERED&select=id,trade_date,symbol"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "apikey": SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status >= 300:
+                return
+            open_rows = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not open_rows:
+            return
+
+        open_symbols = {p.symbol for p in trading_client.get_all_positions()}
+        for row in open_rows:
+            sym = row.get("symbol")
+            if not sym or sym in open_symbols:
+                continue
+            exit_px = None
+            try:
+                closed_orders = trading_client.get_orders(
+                    filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, symbols=[sym])
+                )
+                for o in closed_orders:
+                    if o.side == OrderSide.SELL and o.filled_avg_price:
+                        exit_px = round(float(o.filled_avg_price), 2)
+                        break
+            except Exception as e:
+                print(f"[Reconcile] Could not fetch closed sell order for {sym}: {e}")
+            update_supabase_exit(
+                row.get("id"),
+                row.get("trade_date"),
+                sym,
+                exit_px,
+                "CLOSED_MANUAL",
+                note="reconciled closed position",
+            )
+    except Exception as e:
+        print(f"[Reconcile] Failed to reconcile open trades: {e}")
+
+
 def run_today():
+    reconcile_open_trades()
     cur_et = now_et()
     today_date = cur_et.date()
     clock = trading_client.get_clock()
@@ -519,9 +574,20 @@ def run_today():
 
     supabase_row_id = log_row({"date": str(today_date), "symbol": sym, "pre_gap_pct": round(gap_pct, 2), "open_px": round(open_px, 2), "dipped": True, "qty": qty, "entry_px": round(entry_px, 2), "stop_px": stop_px, "status": "ENTERED", "note": f"buy={buy_order.id}"})
 
-    wait_until(exit_dt.time())
+    # Poll intraday until EOD exit time so we update Supabase as soon as the trade closes
+    closed_intraday = False
+    while now_et().time() < exit_dt.time():
+        time.sleep(30)
+        try:
+            positions = [p for p in trading_client.get_all_positions() if p.symbol == sym]
+            if not positions:
+                closed_intraday = True
+                break
+        except Exception as e:
+            print(f"[{now_et().strftime('%H:%M:%S')}] Error checking position for {sym}: {e}")
+
     try:
-        positions = [p for p in trading_client.get_all_positions() if p.symbol == sym]
+        positions = [] if closed_intraday else [p for p in trading_client.get_all_positions() if p.symbol == sym]
         if positions:
             print(f"[{now_et().strftime('%H:%M:%S')}] EOD exit: cancelling open orders for {sym} and closing position...")
             cancel_orders_for_symbol(sym)
@@ -564,9 +630,9 @@ def run_today():
                 "STOPPED_OUT",
                 note=f"buy={buy_order.id} | stopped out intraday",
             )
-            print(f"[{now_et().strftime('%H:%M:%S')}] {sym} already closed (likely stopped out intraday @ {f'${exit_px:.2f}' if exit_px is not None else 'N/A'}).")
+            print(f"[{now_et().strftime('%H:%M:%S')}] {sym} closed intraday (stopped out @ {f'${exit_px:.2f}' if exit_px is not None else 'N/A'}).")
     except Exception as e:
-        print(f"Error closing {sym} at EOD: {e}")
+        print(f"Error closing {sym}: {e}")
 
 if __name__ == "__main__":
     run_today()
