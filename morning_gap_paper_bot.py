@@ -490,6 +490,11 @@ def reconcile_open_trades():
 
 def run_today():
     reconcile_open_trades()
+    try:
+        import backfill_supabase
+        backfill_supabase.main()
+    except Exception as e:
+        print(f"[Backfill] Skipped: {e}")
     cur_et = now_et()
     today_date = cur_et.date()
     clock = trading_client.get_clock()
