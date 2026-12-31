@@ -9,8 +9,8 @@ from alpaca.trading.enums import OrderSide, OrderType, QueryOrderStatus
 
 ET = ZoneInfo("America/New_York")
 
-APCA_API_KEY_ID = os.environ["APCA_API_KEY_ID"]
-APCA_API_SECRET_KEY = os.environ["APCA_API_SECRET_KEY"]
+APCA_API_KEY_ID = os.environ.get("APCA_API_KEY_ID") or os.environ["ALPACA_API_KEY"]
+APCA_API_SECRET_KEY = os.environ.get("APCA_API_SECRET_KEY") or os.environ["ALPACA_API_SECRET"]
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
